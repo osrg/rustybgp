@@ -268,6 +268,25 @@ impl Connection {
             return out;
         }
 
+        // RFC 6286 2.2: "If the BGP Identifier field of the OPEN message is
+        // zero, or if it is the same as the BGP Identifier of the local BGP
+        // speaker and the message is from an internal peer, then the Error
+        // Subcode is set to "Bad BGP Identifier"." The zero check is done
+        // when the OPEN is decoded. Like BIRD and FRR, a peer is internal
+        // only when its AS equals the AS in our OPEN, so confederation
+        // peers in another member AS are not checked. RFC 6286 3 says the
+        // whole confederation is one AS for the AS-wide unique identifier;
+        // we do not apply that to this check.
+        if open.as_number == self.local_asn && open.router_id == self.local_router_id {
+            let notif =
+                bgp::Message::Notification(rustybgp_packet::Notification::OpenBadBgpIdentifier);
+            out.push(Output::SessionDown(
+                SessionDownReason::LocalNotification(notif.clone()),
+                Some(notif),
+            ));
+            return out;
+        }
+
         // Store remote parameters
         self.remote_asn = open.as_number;
         self.remote_id = open.router_id;
@@ -962,6 +981,68 @@ mod tests {
             o,
             Output::SessionDown(SessionDownReason::LocalNotification(_), Some(_))
         )));
+    }
+
+    fn ibgp_connection() -> Connection {
+        Connection::new(
+            65001,
+            local_router_id(),
+            vec![Capability::MultiProtocol(Family::IPV4)],
+            90,
+            65001,
+        )
+    }
+
+    fn is_bad_bgp_identifier(o: &Output) -> bool {
+        matches!(
+            o,
+            Output::SessionDown(
+                SessionDownReason::LocalNotification(_),
+                Some(bgp::Message::Notification(
+                    rustybgp_packet::Notification::OpenBadBgpIdentifier
+                ))
+            )
+        )
+    }
+
+    #[test]
+    fn ibgp_same_router_id_sends_bad_bgp_identifier() {
+        let mut s = ibgp_connection();
+        let _ = s.process(Input::Connected(false));
+        let out = s.process(Input::MessageReceived(remote_open(
+            65001,
+            local_router_id(),
+            60,
+        )));
+        assert!(has_output(&out, is_bad_bgp_identifier));
+        assert_ne!(s.state(), State::OpenConfirm);
+    }
+
+    #[test]
+    fn ibgp_different_router_id_accepted() {
+        let mut s = ibgp_connection();
+        let _ = s.process(Input::Connected(false));
+        let out = s.process(Input::MessageReceived(remote_open(
+            65001,
+            remote_router_id(),
+            60,
+        )));
+        assert_eq!(s.state(), State::OpenConfirm);
+        assert!(!has_output(&out, |o| matches!(o, Output::SessionDown(..))));
+    }
+
+    #[test]
+    fn ebgp_same_router_id_accepted() {
+        // RFC 6286 2.2 applies the check to internal peers only.
+        let mut s = basic_connection();
+        let _ = s.process(Input::Connected(false));
+        let out = s.process(Input::MessageReceived(remote_open(
+            65002,
+            local_router_id(),
+            60,
+        )));
+        assert_eq!(s.state(), State::OpenConfirm);
+        assert!(!has_output(&out, |o| matches!(o, Output::SessionDown(..))));
     }
 
     #[test]

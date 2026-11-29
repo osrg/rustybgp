@@ -3185,12 +3185,13 @@ impl PeerCodec {
                         data: raw_holdtime.to_be_bytes().to_vec(),
                     })?;
                 let router_id = c.read_u32::<NetworkEndian>().unwrap();
-                // BGP Identifier must be a valid unicast address (RFC 4271 §6.2)
-                let router_id_addr = Ipv4Addr::from(router_id);
-                if router_id_addr.is_unspecified()
-                    || router_id_addr.is_broadcast()
-                    || router_id_addr.is_multicast()
-                {
+                // RFC 6286 2.1: "The BGP Identifier is a 4-octet, unsigned,
+                // non-zero integer that should be unique within an AS."
+                // It replaces the RFC 4271 6.2 rule that the identifier is a
+                // valid unicast IP host address, so only zero is rejected
+                // here. The check against the local identifier for an
+                // internal peer needs session state and is done in the FSM.
+                if router_id == 0 {
                     return Err(Notification::OpenBadBgpIdentifier);
                 }
                 let param_len = c.read_u8().unwrap();
@@ -5450,6 +5451,31 @@ mod open_tests {
                 assert!(capability.is_empty());
             }
             _ => panic!("expected OPEN"),
+        }
+    }
+
+    #[test]
+    fn open_zero_router_id_rejected() {
+        let buf = bgp_msg(1, &open_body(65001, 90, Ipv4Addr::UNSPECIFIED, &[]));
+        let mut codec = default_codec();
+        assert!(matches!(
+            codec.parse_message(&buf),
+            Err(Notification::OpenBadBgpIdentifier)
+        ));
+    }
+
+    #[test]
+    fn open_non_unicast_router_id_accepted() {
+        // RFC 6286 2.1 only requires a non-zero identifier.
+        for id in ["224.0.0.1", "255.255.255.255"] {
+            let buf = bgp_msg(1, &open_body(65001, 90, id.parse().unwrap(), &[]));
+            let mut codec = default_codec();
+            match codec.parse_message(&buf) {
+                Ok(ParsedMessage::Open(open)) => {
+                    assert_eq!(open.router_id, u32::from(id.parse::<Ipv4Addr>().unwrap()));
+                }
+                _ => panic!("expected OPEN for router-id {id}"),
+            }
         }
     }
 
