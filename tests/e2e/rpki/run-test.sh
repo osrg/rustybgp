@@ -40,6 +40,16 @@ fail() {
     FAIL=$((FAIL + 1))
 }
 
+path_count() {
+    jq -er --arg prefix "$1" '
+        (if has($prefix) then .[$prefix] else [] end) as $paths
+        | if ($paths | type) == "array" and all($paths[]; type == "object")
+          then $paths | length
+          else error("expected an array of FRR paths for " + $prefix)
+          end
+    ' <<< "$RECV_ROUTES"
+}
+
 cleanup() {
     echo ""
     echo "Cleaning up..."
@@ -103,10 +113,19 @@ else
     fail "frr-recv <-> rusty BGP session established"
 fi
 
+# A point lookup returns {} both for a missing prefix and for a missing BGP
+# instance. The full table has a routes object, even when it is empty.
+if ! RECV_ROUTES=$(docker exec frr-recv vtysh -c "show bgp ipv4 unicast json" |
+    jq -ecs 'if length == 1 and (.[0].routes | type) == "object"
+             then .[0].routes else error("expected an FRR IPv4 BGP table") end'); then
+    fail "could not query the frr-recv IPv4 BGP table"
+    exit 1
+fi
+
 # Test 3: VALID route (10.0.1.0/24) reaches frr-recv
-PATHS=$(docker exec frr-recv vtysh -c "show bgp ipv4 unicast 10.0.1.0/24 json" 2>/dev/null \
-    | jq '.paths | length' 2>/dev/null || echo "0")
-if [ "$PATHS" -ge 1 ]; then
+if ! PATHS=$(path_count 10.0.1.0/24); then
+    fail "could not query frr-recv for 10.0.1.0/24"
+elif [ "$PATHS" -ge 1 ]; then
     pass "VALID route 10.0.1.0/24 reaches frr-recv"
 else
     fail "VALID route 10.0.1.0/24 reaches frr-recv"
@@ -115,9 +134,9 @@ else
 fi
 
 # Test 4: INVALID route (10.0.2.0/24) does NOT reach frr-recv
-PATHS=$(docker exec frr-recv vtysh -c "show bgp ipv4 unicast 10.0.2.0/24 json" 2>/dev/null \
-    | jq '.paths | length' 2>/dev/null || echo "0")
-if [ "$PATHS" -eq 0 ]; then
+if ! PATHS=$(path_count 10.0.2.0/24); then
+    fail "could not query frr-recv for 10.0.2.0/24"
+elif [ "$PATHS" -eq 0 ]; then
     pass "INVALID route 10.0.2.0/24 does not reach frr-recv"
 else
     fail "INVALID route 10.0.2.0/24 does not reach frr-recv (ROV policy not applied)"
@@ -126,9 +145,9 @@ else
 fi
 
 # Test 5: NOT_FOUND route (10.0.3.0/24) reaches frr-recv
-PATHS=$(docker exec frr-recv vtysh -c "show bgp ipv4 unicast 10.0.3.0/24 json" 2>/dev/null \
-    | jq '.paths | length' 2>/dev/null || echo "0")
-if [ "$PATHS" -ge 1 ]; then
+if ! PATHS=$(path_count 10.0.3.0/24); then
+    fail "could not query frr-recv for 10.0.3.0/24"
+elif [ "$PATHS" -ge 1 ]; then
     pass "NOT_FOUND route 10.0.3.0/24 reaches frr-recv"
 else
     fail "NOT_FOUND route 10.0.3.0/24 reaches frr-recv"
