@@ -209,7 +209,7 @@ impl Handle {
 
     /// Install a BGP route into the kernel FIB.
     ///
-    /// Both `dst` and `nexthop` must be the same address family.
+    /// IPv4 routes also support IPv6 gateways with no link-local scope.
     /// The route is tagged with `RTPROT_BGP` (186).
     /// Uses `NLM_F_CREATE | NLM_F_REPLACE` for atomic add-or-replace.
     async fn install(
@@ -221,9 +221,7 @@ impl Handle {
         table_id: Option<u32>,
     ) -> Result<(), Error> {
         match (dst, nexthop) {
-            (IpAddr::V4(dst), IpAddr::V4(gw)) => {
-                self.install_v4(dst, prefix_len, gw, metric, table_id).await
-            }
+            (IpAddr::V4(dst), gw) => self.install_v4(dst, prefix_len, gw, metric, table_id).await,
             (IpAddr::V6(dst), IpAddr::V6(gw)) => {
                 self.install_v6(dst, prefix_len, gw, metric, table_id).await
             }
@@ -235,7 +233,8 @@ impl Handle {
     ///
     /// Empty `nexthops` withdraws the route; one nexthop installs a
     /// single-path route; two or more nexthops install via `RTA_MULTIPATH`.
-    /// MUP/VPN NLRIs and family mismatches are silently ignored.
+    /// A single unscoped IPv6 link-local nexthop withdraws an IPv4 route.
+    /// MUP/VPN NLRIs and other family mismatches are silently ignored.
     async fn apply(&self, change: &KernelRouteChange) -> Result<(), Error> {
         let (dst, prefix_len) = match change.net {
             packet::Nlri::V4(net) => (IpAddr::V4(net.addr), net.mask),
@@ -260,12 +259,19 @@ impl Handle {
             return self.withdraw(dst, prefix_len, change.table_id).await;
         }
         let addrs: Vec<IpAddr> = change.nexthops.iter().map(|nh| nh.addr()).collect();
-        let result = if addrs.len() == 1 {
-            self.install(dst, prefix_len, addrs[0], change.metric, change.table_id)
-                .await
-        } else {
-            self.install_ecmp(dst, prefix_len, &addrs, change.metric, change.table_id)
-                .await
+        let result = match addrs.as_slice() {
+            [IpAddr::V6(gateway)] if dst.is_ipv4() && gateway.is_unicast_link_local() => {
+                // The request carries no interface scope. Remove the older BGP route.
+                return self.withdraw(dst, prefix_len, change.table_id).await;
+            }
+            [gateway] => {
+                self.install(dst, prefix_len, *gateway, change.metric, change.table_id)
+                    .await
+            }
+            _ => {
+                self.install_ecmp(dst, prefix_len, &addrs, change.metric, change.table_id)
+                    .await
+            }
         };
         match result {
             Err(Error::FamilyMismatch) => Ok(()),
@@ -446,15 +452,20 @@ impl Handle {
         &self,
         dst: Ipv4Addr,
         prefix_len: u8,
-        nexthop: Ipv4Addr,
+        nexthop: IpAddr,
         metric: u32,
         table_id: Option<u32>,
     ) -> Result<(), Error> {
-        let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix(dst, prefix_len)
-            .gateway(nexthop)
-            .protocol(RouteProtocol::Bgp)
-            .priority(metric);
+        let builder = RouteMessageBuilder::<Ipv4Addr>::new().destination_prefix(dst, prefix_len);
+        let mut builder = match nexthop {
+            IpAddr::V4(gw) => builder.gateway(gw),
+            // Linux resolves the egress device for a non-link-local IPv6 gateway.
+            // A link-local gateway needs an interface index unavailable in this request.
+            IpAddr::V6(gw) if !is_link_local(nexthop) => builder.via(gw),
+            IpAddr::V6(_) => return Err(Error::FamilyMismatch),
+        }
+        .protocol(RouteProtocol::Bgp)
+        .priority(metric);
         if let Some(tid) = table_id {
             builder = builder.table_id(tid);
         }
@@ -924,8 +935,21 @@ mod tests {
     async fn test_family_mismatch() {
         let handle = new_handle().await;
 
-        let dst: IpAddr = "10.0.0.0".parse().unwrap();
-        let gw: IpAddr = "::1".parse().unwrap();
+        let dst: IpAddr = "2001:db8:20::".parse().unwrap();
+        let gw: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            handle.install(dst, 48, gw, 100, None).await,
+            Err(Error::FamilyMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network namespace"]
+    async fn test_install_v4_via_unscoped_ipv6_link_local() {
+        let handle = new_handle().await;
+
+        let dst: IpAddr = "198.51.100.0".parse().unwrap();
+        let gw: IpAddr = "fe80::2".parse().unwrap();
         assert!(matches!(
             handle.install(dst, 24, gw, 100, None).await,
             Err(Error::FamilyMismatch)
@@ -1123,6 +1147,77 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires network namespace"]
+    async fn test_apply_install_and_withdraw_v4_via_v6() {
+        let handle = new_handle().await;
+        ip(&["link", "add", "via6-test", "type", "dummy"]);
+        ip(&["link", "set", "via6-test", "up"]);
+        ip(&[
+            "-6",
+            "addr",
+            "add",
+            "2001:db8:8950::1/64",
+            "dev",
+            "via6-test",
+            "nodad",
+        ]);
+
+        let dst = "198.51.100.0".parse().unwrap();
+        let gw = "2001:db8:8950::2".parse().unwrap();
+        let mut change = KernelRouteChange {
+            net: packet::Nlri::V4(packet::bgp::Ipv4Net {
+                addr: dst,
+                mask: 24,
+            }),
+            nexthops: vec![packet::bgp::Nexthop::V6(gw)],
+            metric: 125,
+            table_id: None,
+        };
+        handle.apply(&change).await.unwrap();
+
+        let routes = handle.dump_bgp_routes().await.unwrap();
+        let route = routes
+            .iter()
+            .find(|route| route.dst == IpAddr::V4(dst) && route.prefix_len == 24)
+            .expect("IPv4 route via IPv6 missing from BGP FIB");
+        assert_eq!(route.metric, 125);
+        let output = ip_output(&[
+            "-4",
+            "route",
+            "show",
+            "exact",
+            "198.51.100.0/24",
+            "proto",
+            "bgp",
+        ]);
+        assert!(
+            output.contains("via inet6 2001:db8:8950::2 dev via6-test"),
+            "unexpected IPv4 route: {output}"
+        );
+
+        let link_local = packet::bgp::Nexthop::V6("fe80::2".parse().unwrap());
+        change.nexthops[0] = link_local;
+        handle.apply(&change).await.unwrap();
+        let routes = handle.dump_bgp_routes().await.unwrap();
+        assert!(
+            !routes.iter().any(|r| r.dst == IpAddr::V4(dst)),
+            "the previous IPv6 gateway survived replacement by an unscoped link-local next hop"
+        );
+
+        change.nexthops[0] = packet::bgp::Nexthop::V6(gw);
+        handle.apply(&change).await.unwrap();
+        let routes = handle.dump_bgp_routes().await.unwrap();
+        assert!(routes.iter().any(|r| r.dst == IpAddr::V4(dst)));
+
+        change.nexthops.clear();
+        handle.apply(&change).await.unwrap();
+        let routes = handle.dump_bgp_routes().await.unwrap();
+        assert!(!routes.iter().any(|route| route.dst == IpAddr::V4(dst)));
+
+        ip(&["link", "del", "via6-test"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network namespace"]
     async fn test_apply_ecmp_v4() {
         let handle = new_handle().await;
         let net = packet::Nlri::V4(packet::bgp::Ipv4Net {
@@ -1179,12 +1274,11 @@ mod tests {
     #[ignore = "requires network namespace"]
     async fn test_apply_family_mismatch_silenced() {
         let handle = new_handle().await;
-        let net = packet::Nlri::V4(packet::bgp::Ipv4Net {
-            addr: "10.9.0.0".parse().unwrap(),
-            mask: 24,
+        let net = packet::Nlri::V6(packet::bgp::Ipv6Net {
+            addr: "2001:db8:9::".parse().unwrap(),
+            mask: 48,
         });
-        // IPv6 nexthop for IPv4 prefix: FamilyMismatch is silenced in apply()
-        let nh = packet::bgp::Nexthop::V6("::1".parse().unwrap());
+        let nh = packet::bgp::Nexthop::V4("127.0.0.1".parse().unwrap());
         let result = handle
             .apply(&KernelRouteChange {
                 net,

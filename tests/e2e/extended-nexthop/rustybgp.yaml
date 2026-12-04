@@ -3,6 +3,10 @@ global:
     as: 65001
     router-id: "172.30.1.1"
 
+zebra:
+  config:
+    enabled: true
+
 neighbors:
   - config:
       neighbor-address: "fd00:1::3"

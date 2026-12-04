@@ -8,7 +8,8 @@
 #   1. BGP session establishes between rustybgpd and FRR over IPv6
 #   2. Extended Next Hop capability is negotiated
 #   3. IPv4 routes are exchanged with IPv6 next hops
-#   4. client1 can ping client4 through the routers
+#   4. rustybgpd installs the route from FRR in the IPv4 FIB via the IPv6 transit interface
+#   5. client1 can ping client4 through the routers
 
 set -euo pipefail
 
@@ -107,8 +108,28 @@ else
     docker exec router-frr vtysh -c "show bgp ipv4 unicast" 2>/dev/null || true
 fi
 
-# Test 4: End-to-end ping from client1 to client4
-sleep 2  # allow route installation to complete
+# Test 4: rustybgpd installs the remote prefix as a BGP route via IPv6.
+TRANSIT_IF=$(docker exec router-rusty ip -6 route show exact fd00:1::/64 \
+    | awk '$1 == "fd00:1::/64" && $2 == "dev" {print $3}')
+FIB_READY=0
+FIB_ROUTE=""
+for i in $(seq 1 "$ROUTE_WAIT"); do
+    FIB_ROUTE=$(docker exec router-rusty ip -j -4 route show exact 172.30.4.0/24 proto bgp)
+    if jq -e --arg iface "$TRANSIT_IF" 'any(.[];
+        .dst == "172.30.4.0/24" and .via.family == "inet6"
+        and .via.host == "fd00:1::3" and .dev == $iface)' <<< "$FIB_ROUTE" >/dev/null; then
+        FIB_READY=1
+        break
+    fi
+    sleep 1
+done
+if [ "$FIB_READY" -eq 1 ]; then
+    pass "rustybgpd installed 172.30.4.0/24 via fd00:1::3 on $TRANSIT_IF"
+else
+    fail "rustybgpd IPv4 FIB route via fd00:1::3 on ${TRANSIT_IF:-unknown interface}: ${FIB_ROUTE:-missing}"
+fi
+
+# Test 5: End-to-end ping from client1 to client4
 if docker exec client1 ping -c 3 -W 5 172.30.4.10 >/dev/null 2>&1; then
     pass "client1 can ping client4 (172.30.4.10)"
 else
