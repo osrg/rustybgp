@@ -1407,7 +1407,7 @@ impl Global {
     }
 
     async fn serve(
-        bgp: Option<config::BgpConfig>,
+        mut bgp: Option<config::BgpConfig>,
         bgp_path: Option<std::path::PathBuf>,
         any_peer: bool,
         is_restarting: bool,
@@ -1557,7 +1557,7 @@ impl Global {
                 }
             }
         }
-        if let Some(bgp) = bgp.as_ref()
+        if let Some(bgp) = bgp.as_mut()
             && let Err(e) =
                 config_file::apply_peer_policy_config(&global, &tables, &active_tx, bgp).await
         {

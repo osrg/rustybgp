@@ -34,79 +34,111 @@ use rustybgp_packet as packet;
 
 use super::{GlobalHandle, PeerGroup, PeerParams, TableHandle};
 
+/// Applies the startup configuration and removes skipped reloadable entries
+/// from the snapshot so that the next SIGHUP retries them.
 pub(super) async fn apply_peer_policy_config(
     global: &GlobalHandle,
     tables: &TableHandle,
     active_tx: &mpsc::UnboundedSender<TcpStream>,
-    config: &config::BgpConfig,
+    config: &mut config::BgpConfig,
 ) -> Result<(), Error> {
     {
         let mut server = global.write().await;
 
-        for pg in config.peer_groups.iter().flatten() {
-            if let Some(name) = pg.config.as_ref().and_then(|x| x.peer_group_name.clone())
-                && let Err(e) = server.add_peer_group(name.clone(), PeerGroup::from(pg))
-            {
-                log::warn!("skipping peer group {name}: {e:?}");
-            }
+        if let Some(groups) = &mut config.peer_groups {
+            groups.retain(|pg| {
+                let Some(name) = peer_group_name(pg) else {
+                    return false;
+                };
+                match server.add_peer_group(name.to_owned(), PeerGroup::from(pg)) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("skipping peer group {name}: {e:?}");
+                        false
+                    }
+                }
+            });
         }
 
         let (ptable, (import, export)) = convert::policy_table_from_config(config)?;
         server.replace_policies(tables, ptable, import, export)?;
 
-        for n in config.dynamic_neighbors.iter().flatten() {
-            let Some((prefix, name)) = n
-                .config
-                .as_ref()
-                .and_then(|c| c.prefix.as_deref().zip(c.peer_group.as_deref()))
-            else {
-                log::warn!("skipping dynamic neighbor without prefix or peer group");
-                continue;
-            };
-            let Ok(net) = packet::IpNet::from_str(prefix) else {
-                log::warn!("skipping dynamic neighbor {prefix}: invalid prefix");
-                continue;
-            };
-            if let Err(e) = server.add_dynamic_neighbor(name, net) {
-                log::warn!("skipping dynamic neighbor {prefix}: {e:?}");
-            }
+        if let Some(dynamic) = &mut config.dynamic_neighbors {
+            dynamic.retain(|n| {
+                let Some((prefix, name)) = n
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.prefix.as_deref().zip(c.peer_group.as_deref()))
+                else {
+                    log::warn!("skipping dynamic neighbor without prefix or peer group");
+                    return false;
+                };
+                let Ok(net) = packet::IpNet::from_str(prefix) else {
+                    log::warn!("skipping dynamic neighbor {prefix}: invalid prefix");
+                    return false;
+                };
+                match server.add_dynamic_neighbor(name, net) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::warn!("skipping dynamic neighbor {prefix}: {e:?}");
+                        false
+                    }
+                }
+            });
         }
     }
 
     // Resolve params outside the write lock so that async NDP lookups
     // for unnumbered peers (neighbor-interface) do not hold the lock.
-    let mut resolved: Vec<(PeerParams, Option<String>)> = Vec::new();
-    for p in config.neighbors.iter().flatten() {
-        match PeerParams::try_from(p) {
+    let Some(neighbors) = &mut config.neighbors else {
+        return Ok(());
+    };
+    let mut resolved = Vec::with_capacity(neighbors.len());
+    for n in std::mem::take(neighbors) {
+        let params = match PeerParams::try_from(&n) {
             Ok(mut params) => {
                 if let Some(ifname) = params.neighbor_interface.as_deref() {
                     match kernel::get_link_local_neighbor(ifname).await {
                         Ok(ll) => params.remote_addr = IpAddr::V6(ll),
                         Err(e) => {
                             log::warn!("skipping unnumbered peer {ifname}: NDP lookup failed: {e}");
+                            resolved.push((n, None));
                             continue;
                         }
                     }
                 }
-                let pg = p.config.as_ref().and_then(|c| c.peer_group.clone());
-                resolved.push((params, pg));
+                Some(params)
             }
-            Err(e) => log::warn!("skipping invalid peer config: {}", e),
-        }
+            Err(e) => {
+                log::warn!("skipping invalid peer config: {}", e);
+                None
+            }
+        };
+        resolved.push((n, params));
     }
     let mut server = global.write().await;
-    for (params, pg_name) in resolved {
-        if let Err(e) = server.add_static_peer(params, pg_name.as_deref(), Some(active_tx.clone()))
-        {
-            log::error!("failed to add peer from config: {}", e);
+    for (n, params) in resolved {
+        if let Some(params) = params {
+            let pg_name = n.config.as_ref().and_then(|c| c.peer_group.as_deref());
+            match server.add_static_peer(params, pg_name, Some(active_tx.clone())) {
+                Ok(()) => {
+                    neighbors.push(n);
+                    continue;
+                }
+                Err(e) => log::error!("failed to add peer from config: {}", e),
+            }
+        }
+        // Keep restart-only entries for the next file comparison.
+        if is_unnumbered(&n) {
+            neighbors.push(n);
         }
     }
     Ok(())
 }
 
-/// Reloads the config file at `path` on SIGHUP. `current` is the config
-/// loaded at startup. Each reload compares the new file with the config that
-/// runs now, as GoBGP does, and applies only what changed.
+/// Reloads the config file at `path` on SIGHUP. `current` is the snapshot
+/// retained after startup. Each reload compares the new file with the config
+/// that runs now, as GoBGP does, and applies only what changed.
 ///
 /// Reloaded: policies (defined sets, policy definitions and the global
 /// apply-policy), and added or deleted neighbors, peer groups and dynamic
@@ -547,6 +579,43 @@ name = "{statement}"
         let c = env.reload(c, &neighbor("10.0.0.4", bad)).await;
         assert_eq!(peers(&env).await, Vec::<IpAddr>::new());
         assert!(addrs(&c).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_retries_entries_skipped_at_startup() {
+        let env = Env::new();
+        let dynamic = r#"
+[[dynamic-neighbors]]
+[dynamic-neighbors.config]
+prefix = "10.1.0.0/16"
+peer-group = "g1"
+"#;
+        let group = r#"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "g1"
+peer-as = 65002
+"#;
+        let export = "[neighbors.apply-policy.config]\nexport-policy-list = [\"p1\"]\n";
+        let existing = ip("10.0.0.1");
+        let skipped = ip("10.0.0.2");
+        let startup = neighbor("10.0.0.1", "") + &neighbor("10.0.0.2", export) + dynamic;
+        let mut applied = conf(&startup);
+
+        apply_peer_policy_config(&env.global, &env.tables, &env.active_tx, &mut applied)
+            .await
+            .unwrap();
+        assert_eq!(peers(&env).await, vec![existing]);
+        let existing_context = env.global.read().await.peers[&existing].context.clone();
+
+        // Supply the dependencies while keeping both declarations unchanged.
+        let updated = startup + group + &policies("p1", "s1");
+        let applied = env.reload(applied, &updated).await;
+        assert_eq!(peers(&env).await, vec![existing, skipped]);
+        assert_eq!(applied, conf(&updated));
+        let g = env.global.read().await;
+        assert_eq!(g.peer_group["g1"].dynamic_peers.len(), 1);
+        assert!(Arc::ptr_eq(&existing_context, &g.peers[&existing].context));
     }
 
     #[tokio::test]
