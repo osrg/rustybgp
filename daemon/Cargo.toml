@@ -39,7 +39,7 @@ nix = { version = "0.32", features = ["socket", "net"] }
 uuid = { version = "1", features = ["v4"] }
 log = "0.4"
 env_logger = "0.11"
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 
 [dev-dependencies]
 toml = "1.0"
