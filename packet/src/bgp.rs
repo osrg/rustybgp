@@ -1296,11 +1296,37 @@ impl Attribute {
     pub const FLAG_PARTIAL: u8 = 1 << 5;
     pub(crate) const FLAG_TRANSITIVE: u8 = 1 << 6;
     pub(crate) const FLAG_OPTIONAL: u8 = 1 << 7;
-    /// Flag bits kept when an attribute is stored. Extended Length describes
-    /// only how the received copy was framed; encode() picks it from the value
-    /// length. The low four bits are unused and "MUST be zero when sent"
-    /// (RFC 4271 §4.3).
-    const STORED_FLAGS: u8 = Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE | Self::FLAG_PARTIAL;
+    /// Flag bits kept when an attribute is stored or sent. Extended Length
+    /// describes only how the received copy was framed; encode() picks it from
+    /// the value length. The low four bits are unused and "MUST be zero when
+    /// sent", and the Partial bit applies only to optional transitive
+    /// attributes (RFC 4271 §4.3).
+    fn stored_flags(flags: u8) -> u8 {
+        let kept = flags & (Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE);
+        if kept == (Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE) {
+            kept | (flags & Self::FLAG_PARTIAL)
+        } else {
+            kept
+        }
+    }
+
+    /// Returns whether `flags` is valid for `code` (RFC 4271 §4.3 and §6.3).
+    /// Known attributes must match their canonical Optional and Transitive
+    /// bits, unknown attributes must be optional, and the Partial bit must be
+    /// zero unless both Optional and Transitive are set.
+    pub(crate) fn has_valid_flags(code: u8, flags: u8) -> bool {
+        match Self::canonical_flags(code) {
+            Some(expected)
+                if (flags ^ expected) & (Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE) != 0 =>
+            {
+                return false;
+            }
+            None if flags & Self::FLAG_OPTIONAL == 0 => return false,
+            _ => {}
+        }
+        flags & Self::FLAG_PARTIAL == 0
+            || (flags & Self::FLAG_OPTIONAL != 0 && flags & Self::FLAG_TRANSITIVE != 0)
+    }
 
     pub const ORIGIN: u8 = 1;
     pub const AS_PATH: u8 = 2;
@@ -1345,24 +1371,7 @@ impl Attribute {
         let mut reader = Cursor::new(bytes);
         let flags = reader.read_u8().map_err(|_| invalid())?;
         let code = reader.read_u8().map_err(|_| invalid())?;
-        match Self::canonical_flags(code) {
-            // Match UPDATE parsing: known attributes must have their canonical
-            // Optional and Transitive bits.
-            Some(expected)
-                if (flags ^ expected) & (Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE) != 0 =>
-            {
-                return Err(invalid());
-            }
-            // An unknown well-known attribute makes the peer send a
-            // NOTIFICATION (RFC 4271 Section 6.3). UPDATE parsing rejects it too.
-            None if flags & Self::FLAG_OPTIONAL == 0 => return Err(invalid()),
-            _ => {}
-        }
-        // RFC 4271 Section 4.3: the Partial bit must be 0 for well-known and
-        // optional non-transitive attributes.
-        if flags & Self::FLAG_PARTIAL != 0
-            && (flags & Self::FLAG_OPTIONAL == 0 || flags & Self::FLAG_TRANSITIVE == 0)
-        {
+        if !Self::has_valid_flags(code, flags) {
             return Err(invalid());
         }
         let len = if flags & Self::FLAG_EXTENDED != 0 {
@@ -1422,11 +1431,11 @@ impl Attribute {
     /// Constructs an opaque attribute from raw wire bytes.
     /// Used to preserve unknown optional transitive attributes (RFC 4271 §5.1.4).
     /// Unlike `new_with_bin`, `flags` is kept without consulting `canonical_flags`;
-    /// only the Optional, Transitive and Partial bits are stored.
+    /// only Optional and Transitive are stored, plus Partial when both are set.
     pub fn new_opaque(code: u8, flags: u8, data: Vec<u8>) -> Self {
         Attribute {
             code,
-            flags: flags & Self::STORED_FLAGS,
+            flags: Self::stored_flags(flags),
             data: AttributeData::Opaque(data),
         }
     }
@@ -1441,12 +1450,21 @@ impl Attribute {
         self.flags & Self::FLAG_TRANSITIVE != 0
     }
 
-    /// Returns a clone of this attribute with the PARTIAL bit set.
+    /// Returns a clone of this attribute with the PARTIAL bit set when both
+    /// Optional and Transitive are set.
     /// Used when forwarding an unrecognized optional transitive attribute.
     pub fn with_partial_bit(&self) -> Self {
+        let base = Self::stored_flags(self.flags);
+        let flags = if base & (Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE)
+            == (Self::FLAG_OPTIONAL | Self::FLAG_TRANSITIVE)
+        {
+            base | Self::FLAG_PARTIAL
+        } else {
+            base
+        };
         Attribute {
             code: self.code,
-            flags: self.flags | Self::FLAG_PARTIAL,
+            flags,
             data: self.data.clone(),
         }
     }
@@ -1676,7 +1694,7 @@ impl Attribute {
         };
         Ok(Attribute {
             code,
-            flags: flags & Self::STORED_FLAGS,
+            flags: Self::stored_flags(flags),
             data,
         })
     }
@@ -2062,15 +2080,16 @@ impl Attribute {
 
     fn encode<B: BufMut + AsMut<[u8]>>(&self, dst: &mut B) -> Result<u16, ()> {
         let pos_head = dst.as_mut().len();
+        let base_flags = Self::stored_flags(self.flags);
         match self.code {
             Attribute::ORIGIN => {
-                dst.put_u8(self.flags);
+                dst.put_u8(base_flags);
                 dst.put_u8(self.code);
                 dst.put_u8(1);
                 dst.put_u8(self.value().unwrap() as u8);
             }
             Attribute::MULTI_EXIT_DESC | Attribute::LOCAL_PREF | Attribute::ORIGINATOR_ID => {
-                dst.put_u8(self.flags);
+                dst.put_u8(base_flags);
                 dst.put_u8(self.code);
                 dst.put_u8(4);
                 dst.put_u32(self.value().unwrap());
@@ -2078,9 +2097,9 @@ impl Attribute {
             _ => {
                 let bin = self.binary().unwrap();
                 let flags = if bin.len() > 255 {
-                    self.flags | Attribute::FLAG_EXTENDED
+                    base_flags | Attribute::FLAG_EXTENDED
                 } else {
-                    self.flags
+                    base_flags
                 };
                 dst.put_u8(flags);
                 dst.put_u8(self.code);
@@ -2413,6 +2432,9 @@ fn validate_update(update: ParsedUpdate, is_ebgp: bool) -> Result<Vec<Message>, 
             // Well-known or optional transitive: treat-as-withdraw.
             let treat_as_withdraw = missing_mandatory
                 || error_attrs.iter().any(|e| {
+                    if !Attribute::has_valid_flags(e.attr_code, e.attr_flags) {
+                        return true;
+                    }
                     let optional = e.attr_flags & Attribute::FLAG_OPTIONAL != 0;
                     let transitive = e.attr_flags & Attribute::FLAG_TRANSITIVE != 0;
                     !optional || transitive
@@ -3309,69 +3331,57 @@ impl PeerCodec {
                         c.set_position(c.position() + alen as u64);
                         continue;
                     }
+                    if !Attribute::has_valid_flags(code, flags) {
+                        c.set_position(c.position() + alen as u64);
+                        error_attrs.push(AttributeError {
+                            attr_code: code,
+                            attr_flags: flags,
+                        });
+                        continue;
+                    }
                     match Attribute::canonical_flags(code) {
-                        Some(expected_flags) => {
-                            if (flags ^ expected_flags)
-                                & (Attribute::FLAG_TRANSITIVE | Attribute::FLAG_OPTIONAL)
-                                > 0
-                            {
-                                c.set_position(c.position() + alen as u64);
-                                error_attrs.push(AttributeError {
-                                    attr_code: code,
-                                    attr_flags: flags,
-                                });
-                                continue;
-                            } else {
-                                let cur = c.position();
-                                match Attribute::decode(code, flags, &mut c, alen, self.two_byte_as)
-                                {
-                                    Ok(a) => {
-                                        if code == Attribute::MP_REACH {
-                                            mp_reach_attr = Some(a);
-                                        } else if code == Attribute::MP_UNREACH {
-                                            mp_unreach_attr = Some(a);
-                                        } else if code == Attribute::NEXTHOP {
-                                            reach_nexthop = a
-                                                .binary()
-                                                .and_then(|b| Nexthop::from_bytes(Family::IPV4, b));
-                                        } else if (code == Attribute::AS4_PATH
-                                            || code == Attribute::AS4_AGGREGATOR)
-                                            && !self.two_byte_as
-                                        {
-                                            // RFC 6793 §6: a NEW BGP speaker that
-                                            // receives AS4_PATH/AS4_AGGREGATOR from
-                                            // another NEW speaker must discard it.
-                                        } else {
-                                            attr.push(a);
-                                        }
+                        Some(_) => {
+                            let cur = c.position();
+                            match Attribute::decode(code, flags, &mut c, alen, self.two_byte_as) {
+                                Ok(a) => {
+                                    if code == Attribute::MP_REACH {
+                                        mp_reach_attr = Some(a);
+                                    } else if code == Attribute::MP_UNREACH {
+                                        mp_unreach_attr = Some(a);
+                                    } else if code == Attribute::NEXTHOP {
+                                        reach_nexthop = a
+                                            .binary()
+                                            .and_then(|b| Nexthop::from_bytes(Family::IPV4, b));
+                                    } else if (code == Attribute::AS4_PATH
+                                        || code == Attribute::AS4_AGGREGATOR)
+                                        && !self.two_byte_as
+                                    {
+                                        // RFC 6793 §6: a NEW BGP speaker that
+                                        // receives AS4_PATH/AS4_AGGREGATOR from
+                                        // another NEW speaker must discard it.
+                                    } else {
+                                        attr.push(a);
                                     }
-                                    Err(_) => {
-                                        // RFC 6793 §6: malformed AS4_PATH/AS4_AGGREGATOR
-                                        // are discarded outright, not treated as a
-                                        // generic (possibly treat-as-withdraw) error.
-                                        if code != Attribute::AS4_PATH
-                                            && code != Attribute::AS4_AGGREGATOR
-                                        {
-                                            error_attrs.push(AttributeError {
-                                                attr_code: code,
-                                                attr_flags: flags,
-                                            });
-                                        }
-                                        c.set_position(cur + alen as u64);
-                                        continue;
+                                }
+                                Err(_) => {
+                                    // RFC 6793 §6: malformed AS4_PATH/AS4_AGGREGATOR
+                                    // are discarded outright, not treated as a
+                                    // generic (possibly treat-as-withdraw) error.
+                                    if code != Attribute::AS4_PATH
+                                        && code != Attribute::AS4_AGGREGATOR
+                                    {
+                                        error_attrs.push(AttributeError {
+                                            attr_code: code,
+                                            attr_flags: flags,
+                                        });
                                     }
+                                    c.set_position(cur + alen as u64);
+                                    continue;
                                 }
                             }
                         }
                         None => {
-                            if flags & Attribute::FLAG_OPTIONAL == 0 {
-                                // Unknown well-known: treat-as-withdraw (RFC 4271 §6.3).
-                                error_attrs.push(AttributeError {
-                                    attr_code: code,
-                                    attr_flags: flags,
-                                });
-                                c.set_position(c.position() + alen as u64);
-                            } else if flags & Attribute::FLAG_TRANSITIVE != 0 {
+                            if flags & Attribute::FLAG_TRANSITIVE != 0 {
                                 // Unknown optional transitive: store as opaque blob (RFC 4271 §5.1.4).
                                 let pos = c.position() as usize;
                                 let end = pos + alen as usize;
@@ -8078,6 +8088,207 @@ mod update_tests {
             _ => panic!("expected Reach message"),
         };
         assert!(attr.iter().all(|a| a.code() != 201));
+    }
+
+    #[test]
+    fn atomic_aggregate_with_partial_bit_treat_as_withdraw() {
+        let mut attr_bytes = vec![0x40, 0x01, 0x01, 0x00];
+        attr_bytes.extend_from_slice(&base_attrs_without_origin());
+        attr_bytes.extend_from_slice(&[0x60, Attribute::ATOMIC_AGGREGATE, 0x00]);
+        let buf = raw_update_with_attrs(&attr_bytes);
+        let parsed = ipv4_codec().parse_message(&buf).expect("parse ok");
+        let msgs: Vec<Message> = validate_message(parsed, false).unwrap().collect();
+        assert!(!msgs.is_empty());
+        assert!(
+            msgs.iter()
+                .all(|m| matches!(m, Message::Update(Update::Unreach { .. })))
+        );
+    }
+
+    #[test]
+    fn well_known_attributes_with_partial_bit_treat_as_withdraw() {
+        let cases = [
+            vec![
+                0x60, 0x01, 0x01, 0x00, 0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xFD, 0xEA, 0x40,
+                0x03, 0x04, 0xC0, 0x00, 0x02, 0x01,
+            ],
+            vec![
+                0x40, 0x01, 0x01, 0x00, 0x60, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xFD, 0xEA, 0x40,
+                0x03, 0x04, 0xC0, 0x00, 0x02, 0x01,
+            ],
+            vec![
+                0x40,
+                0x01,
+                0x01,
+                0x00,
+                0x40,
+                0x02,
+                0x06,
+                0x02,
+                0x01,
+                0x00,
+                0x00,
+                0xFD,
+                0xEA,
+                0x40,
+                0x03,
+                0x04,
+                0xC0,
+                0x00,
+                0x02,
+                0x01,
+                0x60,
+                Attribute::LOCAL_PREF,
+                0x04,
+                0x00,
+                0x00,
+                0x00,
+                0x64,
+            ],
+        ];
+        for attr_bytes in cases {
+            let buf = raw_update_with_attrs(&attr_bytes);
+            let parsed = ipv4_codec().parse_message(&buf).expect("parse ok");
+            let msgs: Vec<Message> = validate_message(parsed, false).unwrap().collect();
+            assert!(!msgs.is_empty());
+            assert!(
+                msgs.iter()
+                    .all(|m| matches!(m, Message::Update(Update::Unreach { .. })))
+            );
+        }
+    }
+
+    #[test]
+    fn optional_non_transitive_with_partial_bit_treat_as_withdraw() {
+        let mut aigp_parsed = ipv4_codec()
+            .parse_message(&update_with_aigp(0xA0))
+            .expect("parse ok");
+        let aigp_msgs: Vec<Message> = validate_message(aigp_parsed, false).unwrap().collect();
+        assert!(!aigp_msgs.is_empty());
+        assert!(
+            aigp_msgs
+                .iter()
+                .all(|m| matches!(m, Message::Update(Update::Unreach { .. })))
+        );
+
+        let extras: [&[u8]; 3] = [
+            &[
+                0xA0,
+                Attribute::MULTI_EXIT_DESC,
+                0x04,
+                0x00,
+                0x00,
+                0x00,
+                0x0A,
+            ],
+            &[0xA0, Attribute::CLUSTER_LIST, 0x04, 0x01, 0x02, 0x03, 0x04],
+            &[0xA0, 201, 0x03, 0x04, 0x05, 0x06],
+        ];
+        for extra in extras {
+            let mut attr_bytes = vec![0x40, 0x01, 0x01, 0x00];
+            attr_bytes.extend_from_slice(&base_attrs_without_origin());
+            attr_bytes.extend_from_slice(extra);
+            let buf = raw_update_with_attrs(&attr_bytes);
+            aigp_parsed = ipv4_codec().parse_message(&buf).expect("parse ok");
+            let msgs: Vec<Message> = validate_message(aigp_parsed, false).unwrap().collect();
+            assert!(!msgs.is_empty());
+            assert!(
+                msgs.iter()
+                    .all(|m| matches!(m, Message::Update(Update::Unreach { .. })))
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_optional_or_transitive_bits_treat_as_withdraw() {
+        let extras: [&[u8]; 3] = [
+            &[0x80, Attribute::COMMUNITY, 0x04, 0xFD, 0xE9, 0x00, 0x01],
+            &[0x80, Attribute::ATOMIC_AGGREGATE, 0x00],
+            &[0x80, Attribute::LOCAL_PREF, 0x04, 0x00, 0x00, 0x00, 0x64],
+        ];
+        for extra in extras {
+            let mut attr_bytes = vec![0x40, 0x01, 0x01, 0x00];
+            attr_bytes.extend_from_slice(&base_attrs_without_origin());
+            attr_bytes.extend_from_slice(extra);
+            let buf = raw_update_with_attrs(&attr_bytes);
+            let parsed = ipv4_codec().parse_message(&buf).expect("parse ok");
+            let msgs: Vec<Message> = validate_message(parsed, false).unwrap().collect();
+            assert!(!msgs.is_empty());
+            assert!(
+                msgs.iter()
+                    .all(|m| matches!(m, Message::Update(Update::Unreach { .. })))
+            );
+        }
+    }
+
+    #[test]
+    fn optional_transitive_preserves_partial_bit() {
+        let mut attr_bytes = vec![0x40, 0x01, 0x01, 0x00];
+        attr_bytes.extend_from_slice(&base_attrs_without_origin());
+        attr_bytes.extend_from_slice(&[0xE0, Attribute::COMMUNITY, 0x04, 0xFD, 0xE9, 0x00, 0x01]);
+        attr_bytes.extend_from_slice(&[0xE0, 0xFA, 0x02, 0xAB, 0xCD]);
+        let buf = raw_update_with_attrs(&attr_bytes);
+        let parsed = ipv4_codec().parse_message(&buf).expect("parse ok");
+        let msgs: Vec<Message> = validate_message(parsed, false).unwrap().collect();
+        let attr = match &msgs[..] {
+            [Message::Update(Update::Reach { attr, .. })] => attr,
+            other => panic!("expected a single Reach, got {}", other.len()),
+        };
+        for code in [Attribute::COMMUNITY, 0xFA] {
+            let a = attr
+                .iter()
+                .find(|a| a.code() == code)
+                .unwrap_or_else(|| panic!("attribute {code} must be preserved"));
+            assert_ne!(a.flags() & Attribute::FLAG_PARTIAL, 0);
+            let wire = a.encode_to_bytes();
+            let decoded = Attribute::decode_from_bytes(&wire).expect("re-encoded attr must decode");
+            assert_ne!(decoded.flags() & Attribute::FLAG_PARTIAL, 0);
+        }
+    }
+
+    #[test]
+    fn stored_flags_and_with_partial_bit_enforce_optional_transitive() {
+        let aa = Attribute::new_opaque(Attribute::ATOMIC_AGGREGATE, 0x60, vec![]);
+        assert_eq!(aa.flags() & Attribute::FLAG_PARTIAL, 0);
+        assert_eq!(
+            aa.encode_to_bytes(),
+            vec![0x40, Attribute::ATOMIC_AGGREGATE, 0x00]
+        );
+
+        let med = Attribute::new_opaque(Attribute::MULTI_EXIT_DESC, 0xA0, vec![0; 4]);
+        assert_eq!(med.flags(), Attribute::FLAG_OPTIONAL);
+
+        let aigp = Attribute::new_opaque(Attribute::AIGP, 0xA0, vec![0; 4]);
+        assert_eq!(aigp.flags(), Attribute::FLAG_OPTIONAL);
+        assert_eq!(
+            aigp.encode_to_bytes(),
+            vec![0x80, Attribute::AIGP, 0x04, 0, 0, 0, 0]
+        );
+
+        let origin = Attribute::new_with_value(Attribute::ORIGIN, 0)
+            .unwrap()
+            .with_partial_bit();
+        assert_eq!(origin.flags(), Attribute::FLAG_TRANSITIVE);
+        assert_eq!(
+            origin.encode_to_bytes(),
+            vec![0x40, Attribute::ORIGIN, 0x01, 0x00]
+        );
+
+        let med_val = Attribute::new_with_value(Attribute::MULTI_EXIT_DESC, 42)
+            .unwrap()
+            .with_partial_bit();
+        assert_eq!(med_val.flags(), Attribute::FLAG_OPTIONAL);
+        assert_eq!(
+            med_val.encode_to_bytes(),
+            vec![0x80, Attribute::MULTI_EXIT_DESC, 0x04, 0, 0, 0, 42]
+        );
+
+        let unknown = Attribute::new_opaque(0xFA, 0xC0, vec![1]).with_partial_bit();
+        assert_eq!(
+            unknown.flags(),
+            Attribute::FLAG_OPTIONAL | Attribute::FLAG_TRANSITIVE | Attribute::FLAG_PARTIAL
+        );
+        assert_eq!(unknown.encode_to_bytes(), vec![0xE0, 0xFA, 0x01, 0x01]);
     }
 }
 
