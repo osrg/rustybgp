@@ -1686,14 +1686,14 @@ impl Attribute {
         let buf = self.binary().unwrap();
         let len = buf.len() as u64;
         let mut c = Cursor::new(buf);
-        let mut aslen = 0;
+        let mut aslen: usize = 0;
         while c.position() < len {
             let t = c.read_u8().unwrap();
             let l = c.read_u8().unwrap();
 
             match t {
                 Attribute::AS_PATH_TYPE_SET => aslen += 1,
-                Attribute::AS_PATH_TYPE_SEQ => aslen += l,
+                Attribute::AS_PATH_TYPE_SEQ => aslen += l as usize,
                 Attribute::AS_PATH_TYPE_CONFED_SEQ => {}
                 Attribute::AS_PATH_TYPE_CONFED_SET => {}
                 _ => unreachable!(),
@@ -1701,7 +1701,7 @@ impl Attribute {
 
             c.set_position(c.position() + l as u64 * 4);
         }
-        aslen as usize
+        aslen
     }
 
     pub fn as_path_count(&self, asn: u32) -> Result<usize, Error> {
@@ -3761,6 +3761,51 @@ mod confed_as_path_tests {
         let mut data = seg_bytes(Attribute::AS_PATH_TYPE_SET, &[65100]);
         data.extend_from_slice(&seg_bytes(Attribute::AS_PATH_TYPE_SEQ, &[65200]));
         assert_eq!(as_path(data).as_path_neighbor_as(), None);
+    }
+}
+
+#[cfg(test)]
+mod as_path_length_tests {
+    use super::*;
+
+    fn seq(first: u32, count: u32) -> Vec<u8> {
+        let mut v = vec![Attribute::AS_PATH_TYPE_SEQ, count as u8];
+        for asn in first..first + count {
+            v.extend_from_slice(&asn.to_be_bytes());
+        }
+        v
+    }
+
+    fn length(data: Vec<u8>) -> usize {
+        Attribute::new_with_bin(Attribute::AS_PATH, data)
+            .unwrap()
+            .as_path_length()
+    }
+
+    #[test]
+    fn as_path_length_one_full_segment() {
+        assert_eq!(length(seq(64512, 255)), 255);
+    }
+
+    #[test]
+    fn as_path_length_more_than_255_hops() {
+        let mut data = seq(64512, 255);
+        data.extend_from_slice(&seq(65000, 1));
+        assert_eq!(length(data), 256);
+
+        let mut data = seq(64512, 255);
+        data.extend_from_slice(&seq(65000, 46));
+        assert_eq!(length(data), 301);
+    }
+
+    #[test]
+    fn as_path_length_set_after_255_hops() {
+        let mut data = seq(64512, 255);
+        data.extend_from_slice(&[Attribute::AS_PATH_TYPE_SET, 3]);
+        for asn in [65100u32, 65101, 65102] {
+            data.extend_from_slice(&asn.to_be_bytes());
+        }
+        assert_eq!(length(data), 256);
     }
 }
 
