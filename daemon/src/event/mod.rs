@@ -3896,14 +3896,36 @@ impl PeerSession {
 
         let shutdown_reason = Some(reason);
 
+        // Decide whether graceful restart applies to this disconnect before
+        // the families are split into dropped and stale ones.  The split used
+        // to look at the negotiated GR state, and gr_on_disconnect() was only
+        // applied afterwards.  A GR peer that closed the session with a
+        // NOTIFICATION (no N bit, or a Hard Reset) then had its routes marked
+        // stale, but run() saw no GR state, started no restart timer, and the
+        // stale routes were never removed.
+        let eff_gr = self
+            .negotiated_gr
+            .take()
+            .and_then(|gr| gr_on_disconnect(&shutdown_reason, gr));
+        // LLGR follows the same eligibility rules as GR (RFC 9494 §4.2).
+        let eff_llgr = if eff_gr.is_some()
+            || matches!(
+                shutdown_reason,
+                None | Some(crate::fsm::SessionDownReason::IoError)
+            ) {
+            self.negotiated_llgr.take()
+        } else {
+            self.negotiated_llgr = None;
+            None
+        };
+
         if !self.source.is_empty() {
             let drop_families = families_to_drop_on_disconnect(
                 self.source.keys(),
-                self.negotiated_gr.as_ref(),
-                self.negotiated_llgr.as_ref(),
+                eff_gr.as_ref(),
+                eff_llgr.as_ref(),
             );
-            let stale_families: Vec<Family> = self
-                .negotiated_gr
+            let stale_families: Vec<Family> = eff_gr
                 .as_ref()
                 .map(|g| g.families.clone())
                 .unwrap_or_default();
@@ -3923,19 +3945,8 @@ impl PeerSession {
         }
         disconnect.export_map = std::mem::take(&mut self.export_map);
 
-        disconnect.negotiated_gr = self
-            .negotiated_gr
-            .take()
-            .and_then(|gr| gr_on_disconnect(&shutdown_reason, gr));
-        // LLGR follows the same eligibility rules as GR (RFC 9494 §4.2).
-        if disconnect.negotiated_gr.is_some()
-            || matches!(
-                shutdown_reason,
-                None | Some(crate::fsm::SessionDownReason::IoError)
-            )
-        {
-            disconnect.negotiated_llgr = self.negotiated_llgr.take();
-        }
+        disconnect.negotiated_gr = eff_gr;
+        disconnect.negotiated_llgr = eff_llgr;
         disconnect
     }
 
